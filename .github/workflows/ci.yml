@@ -1,0 +1,147 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "24"
+  TERRAFORM_VERSION: "1.14.5"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm test
+
+  dependency-scan:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm audit --audit-level=low
+      - run: npm audit signatures
+
+  secret-scan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -sSfL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum --check --strict
+          tar -xzf gitleaks.tar.gz gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Scan git history
+        run: gitleaks git --redact --verbose --exit-code 1 .
+      - name: Scan files
+        run: gitleaks dir --redact --verbose --exit-code 1 .
+
+  terraform:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      AWS_ACCESS_KEY_ID: placeholder
+      AWS_SECRET_ACCESS_KEY: placeholder
+      AWS_EC2_METADATA_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - run: terraform fmt -check -diff
+      - run: terraform init -input=false -lockfile=readonly
+      - run: terraform validate
+      - run: terraform plan -input=false -var-file=placeholder.tfvars -out=tfplan
+      - name: Committed plan.txt matches this plan
+        run: |
+          terraform show -no-color tfplan > "$RUNNER_TEMP/plan.txt"
+          diff <(grep -v source_code_hash plan.txt) <(grep -v source_code_hash "$RUNNER_TEMP/plan.txt")
+
+  deploy:
+    needs: [test, dependency-scan, secret-scan, terraform]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      FUNCTION: files-api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Build package
+        working-directory: app
+        run: |
+          npm ci --omit=dev --ignore-scripts
+          AWS_REGION=eu-west-2 FILES_BUCKET=x API_KEY_SECRET_ID=x node -e "require('./src/lambda')"
+          zip -qr ../lambda.zip src package.json node_modules
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+        if: env.ROLE_ARN != ''
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Deploy
+        if: env.ROLE_ARN != ''
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          previous=$(aws lambda get-alias --function-name "$FUNCTION" --name live --query FunctionVersion --output text)
+          aws lambda update-function-code --function-name "$FUNCTION" --zip-file fileb://lambda.zip > /dev/null
+          aws lambda wait function-updated --function-name "$FUNCTION"
+          version=$(aws lambda publish-version --function-name "$FUNCTION" --description "$GITHUB_SHA" --query Version --output text)
+          aws lambda update-alias --function-name "$FUNCTION" --name live --function-version "$version" > /dev/null
+          echo "live: $previous -> $version"
+          if ! curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "$API_URL/health"; then
+            aws lambda update-alias --function-name "$FUNCTION" --name live --function-version "$previous" > /dev/null
+            echo "smoke test failed, rolled back to $previous"
+            exit 1
+          fi
+      - name: Dry run
+        if: env.ROLE_ARN == ''
+        run: echo "AWS_DEPLOY_ROLE_ARN is not set, package built but not deployed."
