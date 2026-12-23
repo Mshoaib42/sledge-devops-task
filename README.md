@@ -25,8 +25,7 @@ npm audit --audit-level=low
 
 ## Reproduce the plan
 
-No AWS account is needed. `offline_plan = true` makes the provider skip its account lookups, so the dummy keys are never used. `111122223333` is the example account ID from the AWS docs.
-
+No AWS account is needed.
 ```
 cd terraform
 unset AWS_PROFILE
